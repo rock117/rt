@@ -189,7 +189,7 @@ async fn run_http_mode(args: &cli::Cli) -> Result<()> {
 
 fn run_traceroute(ip: IpAddr, args: &cli::Cli) -> Result<()> {
     eprintln!(
-        "  {} Traceroute to {} (max {} hops, timeout {}ms)...",
+        "  {} Traceroute to {} ({} hops, timeout {}ms)",
         "→".bright_blue(),
         ip.to_string().bright_white(),
         args.max_hops,

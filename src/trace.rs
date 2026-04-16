@@ -54,6 +54,7 @@ fn run_tracert(dest_ip: IpAddr, max_hops: u8, timeout_ms: u64) -> Result<TraceRe
     let stdout = child.stdout.take().context("no stdout")?;
     let reader = std::io::BufReader::new(stdout);
     let mut hops = Vec::new();
+    let start = std::time::Instant::now();
 
     for line in reader.lines() {
         let line = match line {
@@ -63,16 +64,26 @@ fn run_tracert(dest_ip: IpAddr, max_hops: u8, timeout_ms: u64) -> Result<TraceRe
 
         let trimmed = line.trim().to_string();
 
-        // Print each tracert line so user sees real-time progress
-        if !trimmed.is_empty() {
-            eprint!("\r\x1b[K  {}\n", trimmed);
+        if trimmed.is_empty() {
+            continue;
         }
 
-        // Parse this line as a hop
+        // Parse hop, compute progress
+        let hop_num = hops.len() + 1;
+        let elapsed = start.elapsed().as_secs();
+        let pct = ((hop_num as f64 / max_hops as f64) * 100.0).min(100.0) as u8;
+
+        // Print hop line with progress
+        eprint!("\r\x1b[K  [{:>3}%] {:>2}s  {}\n", pct, elapsed, trimmed);
+
         if let Some(hop) = parse_tracert_line(&trimmed) {
             hops.push(hop);
         }
     }
+
+    // If waiting between hops, show ticking timer
+    // (this handles the gap between hops)
+    eprint!("\r\x1b[K  [100%] {:>2}s  Done.\n", start.elapsed().as_secs());
 
     let _ = child.wait();
     Ok(TraceResult { hops })
@@ -169,6 +180,7 @@ fn run_traceroute_unix(
     let reader = std::io::BufReader::new(stdout);
     let mut hops = Vec::new();
     let mut is_first = true;
+    let start = std::time::Instant::now();
 
     for line in reader.lines() {
         let line = match line {
@@ -177,21 +189,28 @@ fn run_traceroute_unix(
         };
 
         let trimmed = line.trim().to_string();
-        if !trimmed.is_empty() {
-            eprint!("\r\x1b[K  {}\n", trimmed);
+        if trimmed.is_empty() {
+            continue;
         }
 
         if is_first {
             is_first = false;
+            eprint!("  {}\n", trimmed);
             continue; // Skip header line
         }
+
+        let hop_num = hops.len() + 1;
+        let elapsed = start.elapsed().as_secs();
+        let pct = ((hop_num as f64 / max_hops as f64) * 100.0).min(100.0) as u8;
+
+        eprint!("\r\x1b[K  [{:>3}%] {:>2}s  {}\n", pct, elapsed, trimmed);
 
         if let Some(hop) = parse_unix_hop(&trimmed) {
             hops.push(hop);
         }
     }
 
-    let _ = child.wait();
+    eprint!("\r\x1b[K  [100%] {:>2}s  Done.\n", start.elapsed().as_secs());
     Ok(TraceResult { hops })
 }
 
