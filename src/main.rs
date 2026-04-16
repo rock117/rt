@@ -30,17 +30,14 @@ async fn main() -> Result<()> {
 async fn run_ping_mode(args: &cli::Cli) -> Result<()> {
     eprint!("\r\x1b[K  {}", format!("Resolving DNS for {}...", args.target));
 
-    let t0 = std::time::Instant::now();
-    let ip = timing::dns_lookup(args.target.trim()).await?;
-    let dns_time = t0.elapsed();
+    let detail = timing::dns_lookup_detail(args.target.trim()).await?;
 
     eprint!("\r\x1b[K");
     println!();
     println!(
-        "{} {} {}",
+        "{} {}",
         "DNS Results for".bright_white().bold(),
-        args.target.bright_cyan().bold(),
-        format!("({})", ip).bright_black()
+        args.target.bright_cyan().bold()
     );
     println!();
 
@@ -50,22 +47,47 @@ async fn run_ping_mode(args: &cli::Cli) -> Result<()> {
         "── DNS".bright_blue().bold(),
         section.bright_black()
     );
-    println!(
-        "  {:<24} {}",
-        "Resolved IP".bright_white(),
-        ip.to_string().bright_cyan()
-    );
+
+    // CNAME chain
+    if !detail.cname_chain.is_empty() {
+        println!(
+            "  {:<24} {}",
+            "CNAME Chain".bright_white(),
+            detail.cname_chain.first().unwrap().bright_cyan()
+        );
+        for entry in detail.cname_chain.iter().skip(1) {
+            println!("  {:<24} {}", "", entry.bright_cyan());
+        }
+    }
+
+    // All resolved IPs
+    for (i, addr) in detail.addresses.iter().enumerate() {
+        let label = if i == 0 {
+            "Resolved IPs".to_string()
+        } else {
+            String::new()
+        };
+        let ip_colored = if addr.is_ipv4() {
+            addr.to_string().bright_white().to_string()
+        } else {
+            addr.to_string().bright_cyan().to_string()
+        };
+        println!("  {:<24} {}", label.bright_white(), ip_colored);
+    }
+
     println!(
         "  {:<24} {:.1} ms",
-        "DNS Lookup Time".bright_white(),
-        dns_time.as_secs_f64() * 1000.0
+        "Query Time".bright_white(),
+        detail.query_time.as_secs_f64() * 1000.0
     );
     println!("{}", section.bright_black());
     println!();
 
     // Traceroute
     if !args.no_trace {
-        run_traceroute(ip, args)?;
+        if let Some(ip) = detail.addresses.first() {
+            run_traceroute(*ip, args)?;
+        }
     }
 
     Ok(())

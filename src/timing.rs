@@ -201,14 +201,69 @@ async fn read_body(response: hyper::Response<hyper::body::Incoming>) -> u64 {
 }
 
 pub async fn dns_lookup(host: &str) -> Result<IpAddr> {
+    let detail = dns_lookup_detail(host).await?;
+    detail
+        .addresses
+        .first()
+        .copied()
+        .context("DNS returned no results")
+}
+
+pub struct DnsDetail {
+    pub addresses: Vec<IpAddr>,
+    pub cname_chain: Vec<String>,
+    pub query_time: std::time::Duration,
+}
+
+pub async fn dns_lookup_detail(host: &str) -> Result<DnsDetail> {
+    use hickory_resolver::proto::rr::RecordType;
+
     let resolver = TokioResolver::builder_tokio()
         .context("Failed to create DNS resolver")?
         .build();
-    let response = resolver
+
+    // Resolve all IPs
+    let t0 = std::time::Instant::now();
+    let ip_response = resolver
         .lookup_ip(host)
         .await
         .context("DNS lookup failed")?;
-    response.iter().next().context("DNS returned no results")
+    let query_time = t0.elapsed();
+
+    let addresses: Vec<IpAddr> = ip_response.iter().collect();
+
+    // Collect CNAME chain
+    let mut cname_chain = Vec::new();
+    let mut current = host.trim_end_matches('.').to_string();
+    for _ in 0..10 {
+        // max 10 CNAME hops to avoid infinite loops
+        let cname_lookup = resolver.lookup(&current, RecordType::CNAME).await;
+        match cname_lookup {
+            Ok(resp) => {
+                let mut found = false;
+                for record in resp.records() {
+                    let rdata = record.data();
+                    if let Some(cname) = rdata.as_cname() {
+                        let target = cname.0.to_string();
+                        cname_chain.push(format!("{} -> {}", current, target));
+                        current = target;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    Ok(DnsDetail {
+        addresses,
+        cname_chain,
+        query_time,
+    })
 }
 
 fn build_tls_config() -> Arc<rustls::ClientConfig> {
