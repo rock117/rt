@@ -200,7 +200,7 @@ async fn read_body(response: hyper::Response<hyper::body::Incoming>) -> u64 {
     }
 }
 
-async fn dns_lookup(host: &str) -> Result<IpAddr> {
+pub async fn dns_lookup(host: &str) -> Result<IpAddr> {
     let resolver = TokioResolver::builder_tokio()
         .context("Failed to create DNS resolver")?
         .build();

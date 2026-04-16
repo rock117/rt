@@ -3,15 +3,76 @@ mod output;
 mod timing;
 mod trace;
 
+use std::net::IpAddr;
+
 use anyhow::Result;
 use clap::Parser;
 use owo_colors::OwoColorize;
+
+fn is_bare_domain(target: &str) -> bool {
+    !target.starts_with("http://") && !target.starts_with("https://")
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = cli::Cli::parse();
 
-    // Run timing measurement(s)
+    if is_bare_domain(&args.target) {
+        // Bare domain: DNS lookup + traceroute only
+        run_ping_mode(&args).await
+    } else {
+        // URL: full HTTP timing + traceroute
+        run_http_mode(&args).await
+    }
+}
+
+/// Bare domain mode: DNS lookup + traceroute, no HTTP request.
+async fn run_ping_mode(args: &cli::Cli) -> Result<()> {
+    eprint!("\r\x1b[K  {}", format!("Resolving DNS for {}...", args.target));
+
+    let t0 = std::time::Instant::now();
+    let ip = timing::dns_lookup(args.target.trim()).await?;
+    let dns_time = t0.elapsed();
+
+    eprint!("\r\x1b[K");
+    println!();
+    println!(
+        "{} {} {}",
+        "DNS Results for".bright_white().bold(),
+        args.target.bright_cyan().bold(),
+        format!("({})", ip).bright_black()
+    );
+    println!();
+
+    let section = "─".repeat(50);
+    println!(
+        "{} {}",
+        "── DNS".bright_blue().bold(),
+        section.bright_black()
+    );
+    println!(
+        "  {:<24} {}",
+        "Resolved IP".bright_white(),
+        ip.to_string().bright_cyan()
+    );
+    println!(
+        "  {:<24} {:.1} ms",
+        "DNS Lookup Time".bright_white(),
+        dns_time.as_secs_f64() * 1000.0
+    );
+    println!("{}", section.bright_black());
+    println!();
+
+    // Traceroute
+    if !args.no_trace {
+        run_traceroute(ip, args)?;
+    }
+
+    Ok(())
+}
+
+/// URL mode: full HTTP timing + TLS + traceroute.
+async fn run_http_mode(args: &cli::Cli) -> Result<()> {
     let mut results = Vec::new();
     for i in 0..args.count {
         if args.count > 1 {
@@ -40,42 +101,44 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Print summary for multiple requests
     if results.len() > 1 {
         print_summary(&results);
     }
 
-    // Run traceroute
+    // Traceroute
     if !args.no_trace {
         if let Some(ip) = results.first().map(|r| r.ip_address) {
-            eprintln!(
-                "  {} Traceroute to {} (max {} hops, this may take a while)...",
-                "→".bright_blue(),
-                ip.to_string().bright_white(),
-                args.max_hops
-            );
+            run_traceroute(ip, args)?;
+        }
+    }
 
-            let method = args.method.clone();
-            let max_hops = args.max_hops;
-            let timeout = args.timeout;
-            let queries = args.queries;
-            let method_str = method.to_string();
+    Ok(())
+}
 
-            match tokio::task::spawn_blocking(move || {
-                trace::run_traceroute(ip, &method, max_hops, timeout, queries)
-            })
-            .await
-            {
-                Ok(Ok(trace_result)) => {
-                    output::print_traceroute(&trace_result, &method_str);
-                }
-                Ok(Err(e)) => {
-                    eprintln!("{} Traceroute failed: {}", "Error:".red().bold(), e);
-                }
-                Err(e) => {
-                    eprintln!("{} Traceroute task failed: {}", "Error:".red().bold(), e);
-                }
-            }
+fn run_traceroute(ip: IpAddr, args: &cli::Cli) -> Result<()> {
+    eprintln!(
+        "  {} Traceroute to {} (max {} hops, this may take a while)...",
+        "→".bright_blue(),
+        ip.to_string().bright_white(),
+        args.max_hops
+    );
+
+    let method = args.method.clone();
+    let max_hops = args.max_hops;
+    let timeout = args.timeout;
+    let queries = args.queries;
+    let method_str = method.to_string();
+
+    match std::thread::scope(|s| {
+        s.spawn(|| trace::run_traceroute(ip, &method, max_hops, timeout, queries))
+            .join()
+            .unwrap()
+    }) {
+        Ok(trace_result) => {
+            output::print_traceroute(&trace_result, &method_str);
+        }
+        Err(e) => {
+            eprintln!("{} Traceroute failed: {}", "Error:".red().bold(), e);
         }
     }
 
