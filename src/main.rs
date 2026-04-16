@@ -1,5 +1,6 @@
 mod cli;
 mod output;
+mod ping;
 mod timing;
 mod trace;
 
@@ -18,15 +19,13 @@ async fn main() -> Result<()> {
     let args = cli::Cli::parse();
 
     if is_bare_domain(&args.target) {
-        // Bare domain: DNS lookup + traceroute only
         run_ping_mode(&args).await
     } else {
-        // URL: full HTTP timing + traceroute
         run_http_mode(&args).await
     }
 }
 
-/// Bare domain mode: DNS lookup + traceroute, no HTTP request.
+/// Bare domain mode: DNS + Ping + Traceroute
 async fn run_ping_mode(args: &cli::Cli) -> Result<()> {
     eprint!("\r\x1b[K  {}", format!("Resolving DNS for {}...", args.target));
 
@@ -48,7 +47,6 @@ async fn run_ping_mode(args: &cli::Cli) -> Result<()> {
         section.bright_black()
     );
 
-    // CNAME chain
     if !detail.cname_chain.is_empty() {
         println!(
             "  {:<24} {}",
@@ -60,7 +58,6 @@ async fn run_ping_mode(args: &cli::Cli) -> Result<()> {
         }
     }
 
-    // All resolved IPs
     for (i, addr) in detail.addresses.iter().enumerate() {
         let label = if i == 0 {
             "Resolved IPs".to_string()
@@ -83,6 +80,26 @@ async fn run_ping_mode(args: &cli::Cli) -> Result<()> {
     println!("{}", section.bright_black());
     println!();
 
+    // DNS server comparison
+    if args.dns {
+        run_dns_comparison(args, &detail).await?;
+    }
+
+    // ICMP Ping
+    if let Some(ip) = detail.addresses.first() {
+        eprint!("\r\x1b[K  {}", format!("Pinging {} ({} packets)...", ip, args.ping_count));
+        match ping::run_ping(*ip, args.ping_count).await {
+            Ok(ping_result) => {
+                eprint!("\r\x1b[K");
+                output::print_ping(&args.target, &ping_result);
+            }
+            Err(e) => {
+                eprint!("\r\x1b[K");
+                eprintln!("  {} Ping skipped: {}", "⚠".yellow(), e);
+            }
+        }
+    }
+
     // Traceroute
     if !args.no_trace {
         if let Some(ip) = detail.addresses.first() {
@@ -93,7 +110,41 @@ async fn run_ping_mode(args: &cli::Cli) -> Result<()> {
     Ok(())
 }
 
-/// URL mode: full HTTP timing + TLS + traceroute.
+/// DNS server comparison
+async fn run_dns_comparison(args: &cli::Cli, system_detail: &timing::DnsDetail) -> Result<()> {
+    let servers = vec![
+        ("Google", "8.8.8.8"),
+        ("Cloudflare", "1.1.1.1"),
+    ];
+
+    let mut comparisons = vec![timing::DnsComparison {
+        server_label: "System".to_string(),
+        server_ip: "auto".to_string(),
+        result: Ok(system_detail.clone()),
+    }];
+
+    // Query each DNS server concurrently
+    let mut handles = Vec::new();
+    for (label, ip) in servers {
+        let host = args.target.trim().to_string();
+        handles.push(tokio::spawn(async move {
+            timing::DnsComparison {
+                server_label: label.to_string(),
+                server_ip: ip.to_string(),
+                result: timing::dns_lookup_from_server(&host, ip).await,
+            }
+        }));
+    }
+
+    for handle in handles {
+        comparisons.push(handle.await?);
+    }
+
+    output::print_dns_comparison(&comparisons);
+    Ok(())
+}
+
+/// URL mode: full HTTP timing + TLS + traceroute
 async fn run_http_mode(args: &cli::Cli) -> Result<()> {
     let mut results = Vec::new();
     for i in 0..args.count {
@@ -127,7 +178,6 @@ async fn run_http_mode(args: &cli::Cli) -> Result<()> {
         print_summary(&results);
     }
 
-    // Traceroute
     if !args.no_trace {
         if let Some(ip) = results.first().map(|r| r.ip_address) {
             run_traceroute(ip, args)?;

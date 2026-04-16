@@ -34,6 +34,14 @@ pub struct Cli {
     /// HTTP method
     #[arg(long, default_value = "GET")]
     pub http_method: String,
+
+    /// Number of ICMP pings (bare domain mode only)
+    #[arg(short = 'p', long, default_value_t = 4)]
+    pub ping_count: u8,
+
+    /// Compare DNS resolution across multiple servers
+    #[arg(long)]
+    pub dns: bool,
 }
 
 #[derive(Debug, Clone, clap::ValueEnum)]

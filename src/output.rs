@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use owo_colors::OwoColorize;
 
-use crate::timing::{TimingResult, TlsInfo};
+use crate::timing::{DnsComparison, TimingResult, TlsInfo};
 use crate::trace::TraceResult;
 
 pub fn print_timing(target: &str, result: &TimingResult) {
@@ -49,9 +49,9 @@ pub fn print_timing(target: &str, result: &TimingResult) {
 
     let status_text = format!("{} {}", result.status_code, status_name(result.status_code));
     if result.status_code < 400 {
-        println!("  {} {}", "Status:".bright_white(), status_text.green());
+        println!("  {} {} {}", "Status:".bright_white(), status_text.green(), result.http_version.bright_black());
     } else {
-        println!("  {} {}", "Status:".bright_white(), status_text.red());
+        println!("  {} {} {}", "Status:".bright_white(), status_text.red(), result.http_version.bright_black());
     }
     println!();
 }
@@ -60,21 +60,132 @@ pub fn print_tls_info(info: &TlsInfo) {
     let section = "─".repeat(46);
     println!(
         "{} {}",
-        "── TLS Certificate".bright_blue().bold(),
+        "── TLS Certificate Chain".bright_blue().bold(),
         section.bright_black()
     );
 
-    if let Some(cert) = info.peer_certificates.first() {
-        let cert_str = format_cert_summary(cert.as_ref());
-        println!("  {} {}", "Subject:".bright_white(), cert_str.subject.cyan());
-        println!("  {} {}", "Issuer:".bright_white(), cert_str.issuer.cyan());
-        if let Some(expiry) = cert_str.not_after {
-            println!("  {} {}", "Expires:".bright_white(), expiry.bright_white());
-        }
-    } else {
+    let total = info.peer_certificates.len();
+    if total == 0 {
         println!("  {}", "No certificate information available".yellow());
+        println!();
+        return;
     }
 
+    for (i, cert) in info.peer_certificates.iter().enumerate() {
+        let cert_str = format_cert_summary(cert.as_ref());
+        let role = if i == 0 {
+            "Leaf".to_string()
+        } else if i == total - 1 {
+            "Root".to_string()
+        } else {
+            format!("Intermediate {}", i)
+        };
+
+        println!(
+            "  {} {} {}",
+            format!("[{}/{}]", i + 1, total).bright_black(),
+            role.bright_yellow(),
+            cert_str.subject.cyan()
+        );
+        println!(
+            "  {}   {} {}",
+            "",
+            "Issuer:".bright_white(),
+            cert_str.issuer.bright_black()
+        );
+        if let Some(ref expiry) = cert_str.not_after {
+            println!(
+                "  {}   {} {}",
+                "",
+                "Expires:".bright_white(),
+                expiry.bright_white()
+            );
+        }
+        if i < total - 1 {
+            println!();
+        }
+    }
+
+    println!();
+}
+
+pub fn print_dns_comparison(comparisons: &[DnsComparison]) {
+    let section = "─".repeat(50);
+    println!(
+        "{} {}",
+        "── DNS Server Comparison".bright_blue().bold(),
+        section.bright_black()
+    );
+
+    for comp in comparisons {
+        let server_display = format!("{} ({})", comp.server_label, comp.server_ip);
+        match &comp.result {
+            Ok(detail) => {
+                let ips: Vec<String> = detail.addresses.iter().map(|ip| ip.to_string()).collect();
+                let ips_str = ips.join(", ");
+                println!(
+                    "  {:<24} {:.1} ms",
+                    server_display.bright_white(),
+                    detail.query_time.as_secs_f64() * 1000.0
+                );
+                println!(
+                    "  {:<24} {}",
+                    "",
+                    ips_str.cyan()
+                );
+            }
+            Err(e) => {
+                println!(
+                    "  {:<24} {}",
+                    server_display.bright_white(),
+                    format!("Error: {}", e).red()
+                );
+            }
+        }
+    }
+
+    println!("{}", section.bright_black());
+    println!();
+}
+
+pub fn print_ping(_target: &str, result: &crate::ping::PingResult) {
+    let section = "─".repeat(46);
+    println!(
+        "{} {} ({} pings)",
+        "── Ping".bright_blue().bold(),
+        section.bright_black(),
+        result.sent
+    );
+
+    if let Some(min) = result.min() {
+        println!(
+            "  {:<24} {:.1} ms",
+            "Min".bright_white(),
+            min.as_secs_f64() * 1000.0
+        );
+    }
+    if let Some(avg) = result.avg() {
+        println!(
+            "  {:<24} {:.1} ms",
+            "Avg".bright_white(),
+            avg.as_secs_f64() * 1000.0
+        );
+    }
+    if let Some(max) = result.max() {
+        println!(
+            "  {:<24} {:.1} ms",
+            "Max".bright_white(),
+            max.as_secs_f64() * 1000.0
+        );
+    }
+    println!(
+        "  {:<24} {:.0}% ({} of {} lost)",
+        "Packet Loss".bright_white(),
+        result.loss_percent(),
+        result.lost,
+        result.sent
+    );
+    println!("{}", section.bright_black());
     println!();
 }
 

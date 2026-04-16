@@ -23,6 +23,7 @@ pub struct TimingResult {
     pub status_code: u16,
     pub ip_address: IpAddr,
     pub body_size: u64,
+    pub http_version: String,
 }
 
 #[derive(Debug)]
@@ -102,6 +103,12 @@ pub async fn measure(target: &str, http_method: &str) -> Result<TimingResult> {
             .map(|c| c.to_vec())
             .unwrap_or_default();
 
+        // Read ALPN negotiation result
+        let alpn = session
+            .alpn_protocol()
+            .map(|p| String::from_utf8_lossy(p).to_string());
+        let use_h2 = alpn.as_deref() == Some("h2");
+
         let tls_info = TlsInfo {
             protocol_version,
             cipher_suite,
@@ -111,23 +118,38 @@ pub async fn measure(target: &str, http_method: &str) -> Result<TimingResult> {
         progress(&format!("TLS handshake done, {} ({:.1}ms)", tls_info.protocol_version, tls_handshake.as_secs_f64() * 1000.0));
 
         // --- Phase 4 & 5: HTTP over TLS ---
-        progress(&format!("Sending {} request...", http_method));
+        progress(&format!("Sending {} request ({}fallback)...", http_method, if use_h2 { "h2, " } else { "" }));
         let io = TokioIo::new(tls_stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-        tokio::spawn(conn);
 
-        let req = build_request(http_method, &request_path, &host);
-        let t3 = Instant::now();
-        let response = sender.send_request(req).await?;
-        let ttfb = t3.elapsed();
+        let (status_code, ttfb, body_size, content_transfer, http_version) = if use_h2 {
+            let exec = hyper_util::rt::TokioExecutor::new();
+            let (mut sender, conn) = hyper::client::conn::http2::handshake(exec, io).await?;
+            tokio::spawn(conn);
+            let req = build_request(http_method, &request_path, &host);
+            let t3 = Instant::now();
+            let response = sender.send_request(req).await?;
+            let ttfb = t3.elapsed();
+            let status_code = response.status().as_u16();
+            progress(&format!("Got response {} (TTFB {:.1}ms), reading body...", status_code, ttfb.as_secs_f64() * 1000.0));
+            let t4 = Instant::now();
+            let body_size = read_body(response).await;
+            let content_transfer = t4.elapsed();
+            (status_code, ttfb, body_size, content_transfer, "HTTP/2".to_string())
+        } else {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+            tokio::spawn(conn);
+            let req = build_request(http_method, &request_path, &host);
+            let t3 = Instant::now();
+            let response = sender.send_request(req).await?;
+            let ttfb = t3.elapsed();
+            let status_code = response.status().as_u16();
+            progress(&format!("Got response {} (TTFB {:.1}ms), reading body...", status_code, ttfb.as_secs_f64() * 1000.0));
+            let t4 = Instant::now();
+            let body_size = read_body(response).await;
+            let content_transfer = t4.elapsed();
+            (status_code, ttfb, body_size, content_transfer, "HTTP/1.1".to_string())
+        };
 
-        let status_code = response.status().as_u16();
-        progress(&format!("Got response {} (TTFB {:.1}ms), reading body...", status_code, ttfb.as_secs_f64() * 1000.0));
-        let t4 = Instant::now();
-        let body_size = read_body(response).await;
-        let content_transfer = t4.elapsed();
-
-        // Clear progress line
         eprint!("\r\x1b[K");
 
         Ok(TimingResult {
@@ -141,9 +163,10 @@ pub async fn measure(target: &str, http_method: &str) -> Result<TimingResult> {
             status_code,
             ip_address: ip,
             body_size,
+            http_version,
         })
     } else {
-        // Plain HTTP
+        // Plain HTTP — always HTTP/1.1
         progress(&format!("Sending {} request...", http_method));
         let io = TokioIo::new(tcp_stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
@@ -160,7 +183,6 @@ pub async fn measure(target: &str, http_method: &str) -> Result<TimingResult> {
         let body_size = read_body(response).await;
         let content_transfer = t4.elapsed();
 
-        // Clear progress line
         eprint!("\r\x1b[K");
 
         Ok(TimingResult {
@@ -174,6 +196,7 @@ pub async fn measure(target: &str, http_method: &str) -> Result<TimingResult> {
             status_code,
             ip_address: ip,
             body_size,
+            http_version: "HTTP/1.1".to_string(),
         })
     }
 }
@@ -200,6 +223,8 @@ async fn read_body(response: hyper::Response<hyper::body::Incoming>) -> u64 {
     }
 }
 
+// ---- DNS functions ----
+
 pub async fn dns_lookup(host: &str) -> Result<IpAddr> {
     let detail = dns_lookup_detail(host).await?;
     detail
@@ -209,10 +234,17 @@ pub async fn dns_lookup(host: &str) -> Result<IpAddr> {
         .context("DNS returned no results")
 }
 
+#[derive(Clone)]
 pub struct DnsDetail {
     pub addresses: Vec<IpAddr>,
     pub cname_chain: Vec<String>,
-    pub query_time: std::time::Duration,
+    pub query_time: Duration,
+}
+
+pub struct DnsComparison {
+    pub server_label: String,
+    pub server_ip: String,
+    pub result: Result<DnsDetail>,
 }
 
 pub async fn dns_lookup_detail(host: &str) -> Result<DnsDetail> {
@@ -222,7 +254,6 @@ pub async fn dns_lookup_detail(host: &str) -> Result<DnsDetail> {
         .context("Failed to create DNS resolver")?
         .build();
 
-    // Resolve all IPs
     let t0 = std::time::Instant::now();
     let ip_response = resolver
         .lookup_ip(host)
@@ -232,11 +263,9 @@ pub async fn dns_lookup_detail(host: &str) -> Result<DnsDetail> {
 
     let addresses: Vec<IpAddr> = ip_response.iter().collect();
 
-    // Collect CNAME chain
     let mut cname_chain = Vec::new();
     let mut current = host.trim_end_matches('.').to_string();
     for _ in 0..10 {
-        // max 10 CNAME hops to avoid infinite loops
         let cname_lookup = resolver.lookup(&current, RecordType::CNAME).await;
         match cname_lookup {
             Ok(resp) => {
@@ -266,13 +295,50 @@ pub async fn dns_lookup_detail(host: &str) -> Result<DnsDetail> {
     })
 }
 
+pub async fn dns_lookup_from_server(host: &str, server_ip: &str) -> Result<DnsDetail> {
+    use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig};
+    use hickory_resolver::name_server::TokioConnectionProvider;
+
+    let socket_addr: std::net::SocketAddr = format!("{}:53", server_ip)
+        .parse()
+        .context("Invalid DNS server address")?;
+
+    let config = ResolverConfig::from_parts(
+        None,
+        vec![],
+        NameServerConfigGroup::from_ips_clear(&[socket_addr.ip()], socket_addr.port(), false),
+    );
+
+    let resolver = hickory_resolver::TokioResolver::builder_with_config(config, TokioConnectionProvider::default()).build();
+
+    let t0 = std::time::Instant::now();
+    let ip_response = resolver
+        .lookup_ip(host)
+        .await
+        .context(format!("DNS lookup via {} failed", server_ip))?;
+    let query_time = t0.elapsed();
+
+    let addresses: Vec<IpAddr> = ip_response.iter().collect();
+
+    Ok(DnsDetail {
+        addresses,
+        cname_chain: Vec::new(),
+        query_time,
+    })
+}
+
+// ---- TLS helpers ----
+
 fn build_tls_config() -> Arc<rustls::ClientConfig> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
+
+    // Advertise HTTP/2 first, then HTTP/1.1
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
     Arc::new(config)
 }
