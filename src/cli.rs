@@ -20,7 +20,7 @@ pub struct Cli {
     pub max_hops: u8,
 
     /// Timeout per hop in milliseconds
-    #[arg(long, default_value_t = 1000)]
+    #[arg(long, default_value_t = 500)]
     pub timeout: u64,
 
     /// Number of queries per hop

@@ -189,26 +189,24 @@ async fn run_http_mode(args: &cli::Cli) -> Result<()> {
 
 fn run_traceroute(ip: IpAddr, args: &cli::Cli) -> Result<()> {
     eprintln!(
-        "  {} Traceroute to {} (max {} hops, this may take a while)...",
+        "  {} Traceroute to {} (max {} hops, timeout {}ms)...",
         "→".bright_blue(),
         ip.to_string().bright_white(),
-        args.max_hops
+        args.max_hops,
+        args.timeout
     );
 
     let method = args.method.clone();
     let max_hops = args.max_hops;
     let timeout = args.timeout;
     let queries = args.queries;
-    let method_str = method.to_string();
 
     match std::thread::scope(|s| {
         s.spawn(|| trace::run_traceroute(ip, &method, max_hops, timeout, queries))
             .join()
             .unwrap()
     }) {
-        Ok(trace_result) => {
-            output::print_traceroute(&trace_result, &method_str);
-        }
+        Ok(_) => {}
         Err(e) => {
             eprintln!("{} Traceroute failed: {}", "Error:".red().bold(), e);
         }
