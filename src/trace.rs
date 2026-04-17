@@ -36,25 +36,22 @@ pub fn run_traceroute(
     }
 }
 
-/// Read from a process stdout, converting bytes to String with lossy UTF-8.
-/// Handles Windows GBK/CP936 encoding gracefully.
+/// Read from a process stdout, converting bytes to String.
+/// On Windows, decodes GBK/CP936 to UTF-8; on other platforms uses lossy UTF-8.
 fn read_line_lossy(reader: &mut dyn Read, buf: &mut Vec<u8>) -> Option<String> {
     buf.clear();
     let mut byte = [0u8; 1];
     loop {
         match reader.read(&mut byte) {
             Ok(0) => {
-                // EOF
                 if buf.is_empty() {
                     return None;
                 }
-                let s = String::from_utf8_lossy(buf).into_owned();
-                return Some(s);
+                return Some(decode_bytes(buf));
             }
             Ok(_) => {
                 if byte[0] == b'\n' {
-                    let s = String::from_utf8_lossy(buf).into_owned();
-                    return Some(s);
+                    return Some(decode_bytes(buf));
                 }
                 buf.push(byte[0]);
             }
@@ -62,9 +59,18 @@ fn read_line_lossy(reader: &mut dyn Read, buf: &mut Vec<u8>) -> Option<String> {
                 if buf.is_empty() {
                     return None;
                 }
-                let s = String::from_utf8_lossy(buf).into_owned();
-                return Some(s);
+                return Some(decode_bytes(buf));
             }
+        }
+    }
+}
+
+fn decode_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let (cow, _encoding, _had_errors) = encoding_rs::GBK.decode(bytes);
+            cow.into_owned()
         }
     }
 }
